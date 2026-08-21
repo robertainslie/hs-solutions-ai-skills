@@ -1,6 +1,6 @@
 ---
 name: property-dependency
-description: Map HubSpot CRM properties to their asset dependencies (Forms, Lists, Workflows). Find which properties are safe to archive.
+description: Map HubSpot CRM properties to their asset dependencies (Forms, Lists, Workflows, Reports, Views). Find which properties are safe to archive.
 ---
 
 # Property Dependency Mapper — Agent CLI
@@ -9,7 +9,7 @@ description: Map HubSpot CRM properties to their asset dependencies (Forms, List
 Run this when investigating which custom properties are safe to delete, or to understand what's blocking property cleanup.
 
 ## Requirements
-- `HUBSPOT_ACCESS_TOKEN` with read scopes + `forms` + `crm.lists.read` + `automation`
+- `HUBSPOT_ACCESS_TOKEN` with read scopes + `forms` + `crm.lists.read` + `automation` + `reports`
 - Node.js v18+
 
 ## Running
@@ -24,6 +24,8 @@ open dependency-report.html
 - Form field references (Forms API)
 - List/segment filter references (Lists API)
 - Workflow enrollment trigger + set-property action references (Automation API)
+- Report filter, dimension, and measure references (Reports API)
+- View column, filter, and sort references per object type (CRM Views API)
 
 ## Outputs
 - `dependency-data.json` — full dependency map

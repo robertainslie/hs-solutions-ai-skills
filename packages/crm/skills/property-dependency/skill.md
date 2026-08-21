@@ -1,6 +1,6 @@
 ---
 name: property-dependency
-description: Map every custom HubSpot CRM property to the assets that reference it (Forms, Lists, Workflows). Identify which properties are safe to archive vs. blocked before deletion. Requires HUBSPOT_ACCESS_TOKEN with forms + crm.lists.read + automation scopes.
+description: Map every custom HubSpot CRM property to the assets that reference it (Forms, Lists, Workflows, Reports, Views). Identify which properties are safe to archive vs. blocked before deletion. Requires HUBSPOT_ACCESS_TOKEN with forms + crm.lists.read + automation + reports scopes.
 ---
 
 # HubSpot Property Dependency Mapper
@@ -30,6 +30,7 @@ Token must include all CRM read scopes PLUS:
 - `forms` — list all forms
 - `crm.lists.read` — list all segments with filters
 - `automation` — fetch workflow details
+- `reports` — list reports and their property references
 
 Generate at: HubSpot Settings → Integrations → Private Apps → Create app
 
@@ -75,14 +76,19 @@ INCLUDE_NATIVE=1 node ~/hubspot-skills/packages/crm/skills/property-dependency/s
 | Forms | `GET /forms/v2/forms?formTypes=ALL` | `forms` | `formFieldGroups[].fields[].name` (property names) |
 | Lists | `POST /crm/lists/2026-03/search` + `GET /crm/lists/2026-03/{id}?includeFilters=true` | `crm.lists.read` | Filter branch recursive walk for `PROPERTY` type filters |
 | Workflows | `GET /automation/v4/flows/{id}` | `automation` | Enrollment criteria property filters + `0-5` set-property action fields |
+| Reports | `GET /reports/v3/reports` | `reports` | Recursive walk of report JSON for `property` / `propertyName` keys (filters, dimensions, measures) |
+| Views | `GET /crm/v3/objects/{objectType}/views` | existing read scopes | Columns array, sort fields, and filter criteria per object type |
 
-**Note**: The internal HubSpot usage API (`app.hubspot.com/api/crm-usages/...`) requires browser session auth and will not work with a Private App token. The script tests it and falls back automatically.
+**Note on Reports and Views**: HubSpot will *not* block a property DELETE call due to report or view references — the deletion succeeds but the report or view silently breaks. These are shown as separate columns in the matrix so you can decide whether to clean them up first.
+
+**Note on the internal HubSpot usage API**: `app.hubspot.com/api/crm-usages/...` requires browser session auth and will not work with a Private App token. The script tests it and falls back automatically.
 
 ## Interpreting the Report
 
-**Property Dependency Matrix** — rows = custom properties, columns = Forms / Lists / WF-Trigger / WF-Action / Total
+**Property Dependency Matrix** — rows = custom properties, columns = Forms / Lists / WF-Trigger / WF-Action / Reports / Views / Total
 - Green rows = safe to archive (0 usages in any asset)
 - Hover over a count cell to see which assets use it
+- Reports and Views columns are highlighted: deletion is not API-blocked but those assets will break silently
 
 **Safe to Archive** — properties with no usages; can be deleted via API or HubSpot UI
 
@@ -111,5 +117,7 @@ INCLUDE_NATIVE=1 node ~/hubspot-skills/packages/crm/skills/property-dependency/s
 | 403 on forms | Missing `forms` scope | Add to Private App token |
 | 403 on lists | Missing `crm.lists.read` | Add to Private App token |
 | 403 on workflows | Missing `automation` scope | Add to Private App token |
+| 403 on reports | Missing `reports` scope | Add to Private App token |
+| Reports show 0 but portal has reports | List endpoint may return summaries without property refs | Expected — report definition depth varies by report type |
 | Property shows blocked but not found in UI | May be referenced by a hidden/system asset | Check HubSpot Support |
 | Large portal taking long | Lists API fetches filter details per list | Normal — 500+ lists may take several minutes |

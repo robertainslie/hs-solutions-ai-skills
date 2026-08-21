@@ -1,6 +1,6 @@
 # Property Dependency Mapper
 
-Maps every custom CRM property to the assets that reference it — Forms, Lists (segments), and Workflows — so you know which properties are safe to archive and which are blocked before you try to delete them.
+Maps every custom CRM property to the assets that reference it — Forms, Lists (segments), Workflows, Reports, and Views — so you know which properties are safe to archive and which are blocked before you try to delete them.
 
 ## What It Does
 
@@ -9,6 +9,8 @@ Scans your HubSpot portal and builds a complete dependency map:
 - **Forms** — which form fields use each property
 - **Lists/Segments** — which list filters reference each property  
 - **Workflows** — which workflows are triggered by each property, and which workflows set each property
+- **Reports** — which reports reference each property in filters, dimensions, or measures
+- **Views** — which saved CRM index views use each property as a column, filter, or sort field
 
 Outputs:
 - `dependency-data.json` — full raw map
@@ -44,6 +46,7 @@ tickets                       crm.objects.custom.read
 forms                         (list all forms and their fields)
 crm.lists.read                (list all segments and their filter definitions)
 automation                    (fetch workflow enrollment + action details)
+reports                       (list reports and their property references)
 ```
 
 ## Environment Variables
@@ -65,7 +68,7 @@ automation                    (fetch workflow enrollment + action details)
 
 **Safe to archive**: A custom property with 0 usages in any asset. Can be deleted via API (`DELETE /crm/v3/properties/{objectType}/{propertyName}`) or HubSpot UI without errors.
 
-**Blocked**: A property referenced by at least one form, list, or workflow. HubSpot will reject deletion attempts — you must remove the property from all referencing assets first.
+**Blocked**: A property referenced by at least one form, list, workflow, report, or view. For forms, lists, and workflows, HubSpot will reject deletion attempts outright. For reports and views, the DELETE call succeeds but the referencing asset silently breaks — clean those up first if the asset is actively used.
 
 **Access restricted**: Properties with non-default `fieldLevelPermission` (Enterprise feature). These appear in the report's Access Restrictions section.
 
@@ -80,4 +83,6 @@ HubSpot has an internal UI endpoint (`app.hubspot.com/api/crm-usages/...`) that 
 | 403 on forms | Missing `forms` scope | Add `forms` scope to Private App token |
 | 403 on lists | Missing `crm.lists.read` | Add `crm.lists.read` scope |
 | 403 on workflows | Missing `automation` scope | Add `automation` scope |
+| 403 on reports | Missing `reports` scope | Add `reports` scope to Private App token |
+| Reports show 0 matches | List endpoint may return summaries without full property refs | Expected for some report types — property refs are in definition details |
 | Empty lists section | All lists are MANUAL type | Expected — MANUAL lists have no filter criteria |

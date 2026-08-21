@@ -81,7 +81,7 @@ Fix.js requires write scopes (`crm.schemas.*.write`, `crm.objects.*.write`) in a
 
 ## Running the Property Dependency Mapper
 
-Requires `HUBSPOT_ACCESS_TOKEN` with `forms` + `crm.lists.read` + `automation` scopes in addition to standard CRM read scopes.
+Requires `HUBSPOT_ACCESS_TOKEN` with `forms` + `crm.lists.read` + `automation` + `reports` scopes in addition to standard CRM read scopes.
 
 ```bash
 # From any directory (report lands in cwd)

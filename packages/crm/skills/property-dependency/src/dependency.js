@@ -227,9 +227,102 @@ function extractPropertiesFromWorkflow(workflow) {
   return { triggerProps: [...triggerProps], actionProps: [...actionProps] };
 }
 
+// ─── Reports ─────────────────────────────────────────────────────────────────
+
+async function getAllReports() {
+  console.log('  Fetching reports...');
+  const reports = [];
+  let after;
+  try {
+    do {
+      const resp = await apiGet(`/reports/v3/reports?limit=300${after ? `&after=${after}` : ''}`);
+      reports.push(...(resp.results || []));
+      after = resp.paging?.next?.after;
+    } while (after && reports.length < 5000);
+    console.log(`  Found ${reports.length} report(s)`);
+    return reports;
+  } catch (e) {
+    if (e.statusCode === 403) {
+      console.warn('  Warning: No access to reports API (add "reports" scope to your token)');
+      return [];
+    }
+    console.warn(`  Warning: Could not fetch reports (${e.message})`);
+    return [];
+  }
+}
+
+function extractPropertiesFromReport(report) {
+  const props = new Set();
+  function walk(obj) {
+    if (!obj || typeof obj !== 'object') return;
+    if (Array.isArray(obj)) { obj.forEach(walk); return; }
+    for (const [key, val] of Object.entries(obj)) {
+      if ((key === 'property' || key === 'propertyName') && typeof val === 'string' && val) {
+        props.add(val);
+      }
+      if (typeof val === 'object') walk(val);
+    }
+  }
+  walk(report);
+  return props;
+}
+
+// ─── Views ────────────────────────────────────────────────────────────────────
+
+async function getAllViews(objectDefs) {
+  console.log('  Fetching views...');
+  const allViews = [];
+  for (const obj of objectDefs) {
+    try {
+      const resp = await apiGet(`/crm/v3/objects/${obj.name}/views?limit=300`);
+      const views = resp.results || [];
+      for (const v of views) v._objectTypeId = obj.objectTypeId;
+      allViews.push(...views);
+    } catch (e) {
+      if (e.statusCode === 404 || e.statusCode === 400) continue; // object may not support views
+      if (e.statusCode === 403) {
+        console.warn('  Warning: No access to views API');
+        return allViews;
+      }
+      // other errors (e.g. 500 on unsupported object types): skip silently
+    }
+  }
+  console.log(`  Found ${allViews.length} view(s) across all objects`);
+  return allViews;
+}
+
+function extractPropertiesFromView(view) {
+  const props = new Set();
+
+  // Columns — array of property-name strings or {name} objects
+  for (const col of view.columns || []) {
+    if (typeof col === 'string') props.add(col);
+    else if (col.name) props.add(col.name);
+  }
+
+  // Sort fields
+  for (const sort of view.sorts || view.sorting || []) {
+    if (sort.propertyName) props.add(sort.propertyName);
+    else if (typeof sort === 'string') props.add(sort);
+  }
+
+  // Filter criteria — recursive walk for propertyName keys
+  function walkFilters(obj) {
+    if (!obj || typeof obj !== 'object') return;
+    if (Array.isArray(obj)) { obj.forEach(walkFilters); return; }
+    for (const [key, val] of Object.entries(obj)) {
+      if (key === 'propertyName' && typeof val === 'string' && val) props.add(val);
+      if (typeof val === 'object') walkFilters(val);
+    }
+  }
+  walkFilters(view.filters || view.filterGroups);
+
+  return props;
+}
+
 // ─── Dependency Map Builder ───────────────────────────────────────────────────
 
-async function buildDependencyMap(objects, forms, lists, workflows) {
+async function buildDependencyMap(objects, forms, lists, workflows, reports, views) {
   const map = new Map(); // key = "objectTypeId:propertyName"
 
   const ensure = (objectTypeId, objectName, objectLabel, prop) => {
@@ -244,7 +337,7 @@ async function buildDependencyMap(objects, forms, lists, workflows) {
         propertyLabel: prop.label || prop.name,
         hubspotDefined: prop.hubspotDefined,
         fieldLevelPermission: prop.fieldLevelPermission || null,
-        usages: { forms: [], lists: [], workflows_trigger: [], workflows_action: [] },
+        usages: { forms: [], lists: [], workflows_trigger: [], workflows_action: [], reports: [], views: [] },
         totalUsages: 0,
         canArchive: !prop.hubspotDefined, // start optimistic; will flip false if usages found
         blockingAssets: [],
@@ -351,15 +444,55 @@ async function buildDependencyMap(objects, forms, lists, workflows) {
     }
   }
 
+  // Reports — cross-object (like forms): match property name against all objects
+  for (const report of reports) {
+    const propNames = extractPropertiesFromReport(report);
+    for (const propName of propNames) {
+      for (const obj of objects) {
+        const prop = (obj.properties || []).find((p) => p.name === propName);
+        if (!prop) continue;
+        if (!INCLUDE_NATIVE && prop.hubspotDefined) continue;
+        const entry = map.get(`${obj.objectTypeId}:${propName}`);
+        if (!entry) continue;
+        const already = entry.usages.reports.find((r) => r.reportId === (report.id || report.reportId));
+        if (!already) {
+          entry.usages.reports.push({ reportId: report.id || report.reportId, reportName: report.name || String(report.id) });
+        }
+      }
+    }
+  }
+
+  // Views — object-scoped via _objectTypeId attached during fetch
+  for (const view of views) {
+    const propNames = extractPropertiesFromView(view);
+    const objectTypeId = view._objectTypeId;
+    const obj = objects.find((o) => o.objectTypeId === objectTypeId);
+    if (!obj) continue;
+
+    for (const propName of propNames) {
+      const prop = (obj.properties || []).find((p) => p.name === propName);
+      if (!prop) continue;
+      if (!INCLUDE_NATIVE && prop.hubspotDefined) continue;
+      const entry = map.get(`${obj.objectTypeId}:${propName}`);
+      if (!entry) continue;
+      const already = entry.usages.views.find((v) => v.viewId === (view.id || view.viewId));
+      if (!already) {
+        entry.usages.views.push({ viewId: view.id || view.viewId, viewName: view.name || String(view.id) });
+      }
+    }
+  }
+
   // Finalize canArchive + blockingAssets + totalUsages
   for (const entry of map.values()) {
     const u = entry.usages;
-    entry.totalUsages = u.forms.length + u.lists.length + u.workflows_trigger.length + u.workflows_action.length;
+    entry.totalUsages = u.forms.length + u.lists.length + u.workflows_trigger.length + u.workflows_action.length + u.reports.length + u.views.length;
     entry.canArchive = !entry.hubspotDefined && entry.totalUsages === 0;
     if (u.forms.length)              entry.blockingAssets.push(...u.forms.map((f) => `Form: ${f.formName}`));
     if (u.lists.length)              entry.blockingAssets.push(...u.lists.map((l) => `List: ${l.listName}`));
     if (u.workflows_trigger.length)  entry.blockingAssets.push(...u.workflows_trigger.map((w) => `WF trigger: ${w.workflowName}`));
     if (u.workflows_action.length)   entry.blockingAssets.push(...u.workflows_action.map((w) => `WF action: ${w.workflowName}`));
+    if (u.reports.length)            entry.blockingAssets.push(...u.reports.map((r) => `Report: ${r.reportName}`));
+    if (u.views.length)              entry.blockingAssets.push(...u.views.map((v) => `View: ${v.viewName}`));
   }
 
   return map;
@@ -387,6 +520,8 @@ function generateHtml(portalId, objects, depMap) {
     const listTips = e.usages.lists.map((l) => `List (${l.processingType}): ${l.listName}`).join('\n');
     const wfTrigTips = e.usages.workflows_trigger.map((w) => `${w.isEnabled ? '✓' : '✗'} WF trigger: ${w.workflowName}`).join('\n');
     const wfActTips = e.usages.workflows_action.map((w) => `${w.isEnabled ? '✓' : '✗'} WF action: ${w.workflowName}`).join('\n');
+    const reportTips = e.usages.reports.map((r) => `Report: ${r.reportName}`).join('\n');
+    const viewTips = e.usages.views.map((v) => `View: ${v.viewName}`).join('\n');
     const rowClass = e.canArchive ? 'safe' : '';
     const archiveBadge = e.canArchive
       ? '<span class="badge badge-safe">Safe to archive</span>'
@@ -399,6 +534,8 @@ function generateHtml(portalId, objects, depMap) {
       <td class="num" title="${listTips}">${e.usages.lists.length || '—'}</td>
       <td class="num" title="${wfTrigTips}">${e.usages.workflows_trigger.length || '—'}</td>
       <td class="num" title="${wfActTips}">${e.usages.workflows_action.length || '—'}</td>
+      <td class="num" title="${reportTips}">${e.usages.reports.length || '—'}</td>
+      <td class="num" title="${viewTips}">${e.usages.views.length || '—'}</td>
       <td class="num"><strong>${e.totalUsages || '—'}</strong></td>
       <td class="shrink">${archiveBadge}${permBadge}</td>
     </tr>`;
@@ -473,6 +610,8 @@ function generateHtml(portalId, objects, depMap) {
         <div class="stat-card"><div class="number">${[...depMap.values()].reduce((s,e)=>s+e.usages.forms.length,0)}</div><div class="label">Form Usages</div></div>
         <div class="stat-card"><div class="number">${[...depMap.values()].reduce((s,e)=>s+e.usages.lists.length,0)}</div><div class="label">List Usages</div></div>
         <div class="stat-card"><div class="number">${[...depMap.values()].reduce((s,e)=>s+e.usages.workflows_trigger.length+e.usages.workflows_action.length,0)}</div><div class="label">Workflow Usages</div></div>
+        <div class="stat-card"><div class="number">${[...depMap.values()].reduce((s,e)=>s+e.usages.reports.length,0)}</div><div class="label">Report Usages</div></div>
+        <div class="stat-card"><div class="number">${[...depMap.values()].reduce((s,e)=>s+e.usages.views.length,0)}</div><div class="label">View Usages</div></div>
       </div>
     </section>
 
@@ -503,11 +642,13 @@ function generateHtml(portalId, objects, depMap) {
               <th class="num" title="Lists/segments filtering on this property">Lists</th>
               <th class="num" title="Workflows triggered by this property">WF Trigger</th>
               <th class="num" title="Workflows that set this property">WF Action</th>
+              <th class="num" title="Reports referencing this property (deletion not blocked, but report will break)">Reports</th>
+              <th class="num" title="Saved CRM views using this property as a column, filter, or sort (deletion not blocked, but view will break)">Views</th>
               <th class="num">Total</th>
               <th class="shrink">Status</th>
             </tr>
           </thead>
-          <tbody id="dep-tbody">${tableRows || '<tr><td colspan="8" class="empty">No custom properties found</td></tr>'}</tbody>
+          <tbody id="dep-tbody">${tableRows || '<tr><td colspan="10" class="empty">No custom properties found</td></tr>'}</tbody>
         </table>
       </div>
     </section>
@@ -515,7 +656,7 @@ function generateHtml(portalId, objects, depMap) {
     ${safeToArchive.length > 0 ? `
     <section>
       <h2>Safe to Archive (${safeToArchive.length} properties)</h2>
-      <p class="note">These custom properties have no usages in Forms, Lists, or Workflows. They can be archived via the HubSpot UI or <code>DELETE /crm/v3/properties/{objectType}/{propertyName}</code>.</p>
+      <p class="note">These custom properties have no usages in Forms, Lists, Workflows, Reports, or Views. They can be archived via the HubSpot UI or <code>DELETE /crm/v3/properties/{objectType}/{propertyName}</code>.</p>
       <div class="table-wrap">
         <table>
           <thead><tr><th class="shrink">Object</th><th>Property</th><th>Note</th></tr></thead>
@@ -578,7 +719,7 @@ async function main() {
   }
 
   // Test internal usage API (browser-only — will 401 with Private App token)
-  console.log('[0/5] Testing internal HubSpot usage API...');
+  console.log('[0/7] Testing internal HubSpot usage API...');
   try {
     await apiRequest('GET', 'app.hubspot.com',
       `/api/crm-usages/v2/usages/PROPERTY/0-1%2Femail/parents/page?portalId=${portalId}&clienttimeout=5000`
@@ -589,7 +730,7 @@ async function main() {
   }
 
   // 1. Collect all properties from major objects
-  console.log('[1/5] Collecting properties...');
+  console.log('[1/7] Collecting properties...');
   let customSchemas = [];
   try {
     const resp = await apiGet('/crm/v3/schemas?archived=false');
@@ -611,20 +752,28 @@ async function main() {
   }
 
   // 2. Forms
-  console.log('\n[2/5] Loading forms...');
+  console.log('\n[2/7] Loading forms...');
   const forms = await getAllForms();
 
   // 3. Lists
-  console.log('\n[3/5] Loading lists...');
+  console.log('\n[3/7] Loading lists...');
   const lists = await getAllLists();
 
   // 4. Workflows
-  console.log('\n[4/5] Loading workflows...');
+  console.log('\n[4/7] Loading workflows...');
   const workflows = await getAllWorkflows();
 
-  // 5. Build dependency map
-  console.log('\n[5/5] Building dependency map...');
-  const depMap = await buildDependencyMap(objects, forms, lists, workflows);
+  // 5. Reports
+  console.log('\n[5/7] Loading reports...');
+  const reports = await getAllReports();
+
+  // 6. Views
+  console.log('\n[6/7] Loading views...');
+  const views = await getAllViews(objects);
+
+  // 7. Build dependency map
+  console.log('\n[7/7] Building dependency map...');
+  const depMap = await buildDependencyMap(objects, forms, lists, workflows, reports, views);
 
   const customEntries = [...depMap.values()].filter((e) => !e.hubspotDefined);
   const safe = customEntries.filter((e) => e.canArchive).length;
